@@ -21,199 +21,179 @@ pub fn compute_bounds(
     instances: &mut Vec<TemplateInstance>,
     id_to_position: &HashMap<usize, usize>,
     program_archive: &ProgramArchive,
-    prime: &String
+    prime: &String,
 ) -> CCResult {
     use program_structure::utils::constants::UsefulConstants;
 
-    let mut reports = vec![];
+    let reports = vec![];
     let prime = UsefulConstants::new(prime).get_p().clone();
+    let full_range = Bounds {
+        min: BigInt::from(0),
+        max: prime.clone() - BigInt::from(1),
+    };
 
-    // First round -> compute the bounds taking into account just the statements
-    for instance in instances.iter_mut() {
-        let environment = transform_header_into_environment(&instance.header);
-        treat_statement(&instance.code, &mut instance.signals_to_bounds, &environment, &prime);
-        for (signal, bounds) in &instance.signals_to_bounds {
-            println!("Signal: {}, Bounds: {:?}", signal, bounds);
+    // Helper to compare two bounds maps without assuming Bounds implements PartialEq
+    fn bounds_map_changed(
+        old: &HashMap<String, (Bounds, bool)>,
+        new: &HashMap<String, (Bounds, bool)>,
+    ) -> bool {
+        if old.len() != new.len() {
+            return true;
         }
-        println!()
+        for (key, (new_b, new_flag)) in new {
+            match old.get(key) {
+                Some((old_b, old_flag)) => {
+                    if old_b.min != new_b.min || old_b.max != new_b.max || old_flag != new_flag {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+        false
     }
 
-    // Connect the inputs with the bounds that we have computed for the father components
-
-    // 1. For each template_instance compute the father templates that call it
-
+    // 1. For each template instance, compute the father templates that call it
     let template_to_fathers = compute_father_templates(instances);
 
-
-    // EXAMPLE: Just to print the info of each template their father
-    for (template_id, fathers) in &template_to_fathers{
+    for (template_id, fathers) in &template_to_fathers {
         let pos = id_to_position[template_id];
-        let template_name = instances[pos].template_name.clone();
+        let template_name = &instances[pos].template_name;
         println!("The template {} has the following fathers: ", template_name);
-        for (comp, father_id) in fathers{
+        for (comp, father_id) in fathers {
             let father_pos = id_to_position[father_id];
             let father_name = &instances[father_pos].template_name;
             println!("Template {} subcomponent {}", father_name, comp);
         }
     }
-    //En template_to_fathers tenemos un hashmap con clave el id de cada template y valor un vector con los nombres e ids de los templates padres
-    //los bounds estan en istances, 
-    // 2. Check the bounds of the signal in this father templates. Take the least precise bounds
-    // Example:
-    // For signal x, we look at their father. If the father component has the subcomponent com
-    // check the value of the signal com.x --> update using this signals
-    // Take the min for the mins and max for the maxs between all fathers
 
-    for (template_id, fathers) in &template_to_fathers{
-        //let mut new_bounds: HashMap<String, Bounds> = HashMap::new();
+    // Seed maps propagated between templates on each fixed-point iteration:
+    // - inherited_inputs[pos]: bounds for this template's input signals (from all its fathers)
+    // - received_outputs[pos]: bounds for subcomponent output signals ("comp.out") (from its children)
+    let num_instances = instances.len();
+    let mut inherited_inputs: Vec<HashMap<String, (Bounds, bool)>> =
+        vec![HashMap::new(); num_instances];
+    let mut received_outputs: Vec<HashMap<String, (Bounds, bool)>> =
+        vec![HashMap::new(); num_instances];
 
-        let pos = id_to_position[template_id];
-        let template_name = &instances[pos].template_name;
-        let  templ_bounds: &mut HashMap<String, (Bounds, bool)> = &mut instances[pos].signals_to_bounds.clone();
-        // Check the father templates and get the bounds
-        for (comp_name, father_id) in fathers{
-            let father_pos = id_to_position[father_id];
-            let father_name = &instances[father_pos].template_name;
-            let father_bounds = &instances[father_pos].signals_to_bounds;
+    // Safety cap to guarantee termination even if modular arithmetic wraps around
+    let total_triggers: usize = instances.iter().map(|inst| inst.triggers.len()).sum();
+    let max_iterations = (num_instances + total_triggers + 1) * 2;
 
-            // get the bounds that are of the form
-            // comp_name.signal name --> we can use the bound signal_name for the child template
-
-            for (signal, bounds) in father_bounds{
-                // split and study only if the part before the point is comp_name
-                let splitted_signal_name: Vec<&str> = signal.split(".").collect();
-                if splitted_signal_name[0] == comp_name{
-                    // in this case it may be a input/output signal --> we need to update the child
-                    if splitted_signal_name.len() > 1{
-                        // in this case it is a signal of the child component --> we study it
-                        // Example just to show the intuition
-                        let signal_name = splitted_signal_name[1];
-
-                        println!("The signal {} of the template {} has the following bounds in the father template {}",
-                            signal_name,
-                            template_name, 
-                            father_name
-                        );
-                        println!("Bounds: {}, {}",
-                            (bounds.0).min,
-                            (bounds.0).max
-                        );
-                       let new_bounds =Bounds{
-                            min: (bounds.0).min.clone().min((templ_bounds.get(signal_name).unwrap().0).min.clone()),
-                            max: (bounds.0).max.clone().max((templ_bounds.get(signal_name).unwrap().0).max.clone())
-                        };
-
-                        //templ_bounds.remove_entry(signal_name);
-                        templ_bounds.insert(signal_name.to_string(), (new_bounds, bounds.1));
-                        
-                    }   
-                }
-                // in other case it is not a signal of the children component, no need to study
+    for iteration in 0..max_iterations {
+        // Recompute every template from a fresh context seeded ONLY with its
+        // inherited inputs and received child outputs (avoids stale array bounds).
+        for pos in 0..num_instances {
+            let mut fresh_context: HashMap<String, (Bounds, bool)> = HashMap::new();
+            for (sig, bounds) in &inherited_inputs[pos] {
+                fresh_context.insert(sig.clone(), bounds.clone());
             }
+            for (sig, bounds) in &received_outputs[pos] {
+                fresh_context.insert(sig.clone(), bounds.clone());
+            }
+
+            let environment = transform_header_into_environment(&instances[pos].header);
+            treat_statement(&instances[pos].code, &mut fresh_context, &environment, &prime);
+            instances[pos].signals_to_bounds = fresh_context;
         }
 
-    }
-    
+        // 2. Propagate inputs: Father -> Child (take the union / least precise bounds across all fathers)
+        let mut next_inherited_inputs: Vec<HashMap<String, (Bounds, bool)>> =
+            vec![HashMap::new(); num_instances];
 
-    // Second round -> compute the bounds taking into account the statements and the input values
-    for instance in instances.iter_mut() {
-        let environment = transform_header_into_environment(&instance.header);
-        treat_statement(&instance.code, &mut instance.signals_to_bounds, &environment, &prime);
-        for (signal, bounds) in &instance.signals_to_bounds {
-            println!("Signal: {}, Bounds: {:?}", signal, bounds);
-        }
-        println!()
-    }
-    // To get the name of the signal do the following: 
-    // subcomponent_name.in1 ==> it corresponds to the input signal in1 of subcomponent_name
+        for (template_id, fathers) in &template_to_fathers {
+            let pos = id_to_position[template_id];
+            let template_name = &instances[pos].template_name;
+            let template_inputs = program_archive.get_template_data(template_name).get_inputs();
 
+            for input_name in template_inputs.keys() {
+                let mut combined: Option<(Bounds, bool)> = None;
 
-    // 3. Now send the information of the outputs to all fathers
-    let mut father_updates: HashMap<usize, HashMap<String, (Bounds, bool)>> = HashMap::new();
-    for (template_id, fathers) in &template_to_fathers{
-        //let mut new_bounds: HashMap<String, Bounds> = HashMap::new();
-
-        let pos = id_to_position[template_id];
-        let template_name = instances[pos].template_name.clone();
-        let templ_bounds: HashMap<String, (Bounds, bool)> = instances[pos].signals_to_bounds.clone();
-        // Check the father templates and get the bounds
-
-
-            // get the bounds that are of the form
-            // comp_name.signal name --> we can use the bound signal_name for the child template
-
-        for (signal, bounds) in templ_bounds{
-            // split and study only if the part before the point is comp_name
-            
-            if signal == "out"{
-                for (comp_name, father_id) in fathers{
+                for (comp_name, father_id) in fathers {
                     let father_pos = id_to_position[father_id];
-                    let father_name = instances[father_pos].template_name.clone();
-                    let father_bounds = father_updates
-                        .get(&father_pos)
+                    let father_signal_key = format!("{}.{}", comp_name, input_name);
+                    let father_bound = instances[father_pos]
+                        .signals_to_bounds
+                        .get(&father_signal_key)
                         .cloned()
-                        .unwrap_or_else(|| instances[father_pos].signals_to_bounds.clone());
-                    let mut updated_father_bounds = father_bounds.clone();
+                        .unwrap_or_else(|| (full_range.clone(), false));
 
-                    println!("The signal {} of the template {} has the following bounds that will transfer to the father template {}",
-                    signal,
-                    template_name, 
-                    father_name
-                    );
-                    println!("Bounds: [{}, {}]",
-                        (bounds.0).min,
-                        (bounds.0).max
-                    );
-
-                    // TODO: use this bounds for updating
-                    //ANtes de insertar coger todas las de los padres.
-                    //father_bounds.remove_entry(signal.to_string());
-                    for (signal_father, bounds_father) in &father_bounds{
-                        let splitted_signal_name: Vec<&str> = signal_father.split(".").collect();
-                        if splitted_signal_name[0] == comp_name{
-                            // in this case it may be a input/output signal --> we need to update the child
-                            if splitted_signal_name.len() > 1{
-                                let new_bounds =Bounds{
-                                    min: (bounds.0).min.clone().min((bounds_father.0).min.clone()),
-                                    max: (bounds.0).max.clone().max((bounds_father.0).max.clone())
-                                };
-                                updated_father_bounds.insert(
-                                    signal_father.clone(),
-                                    (new_bounds, bounds.1 && bounds_father.1),
-                                );
-                            }
-                        }
-                    }
-                    father_updates.insert(father_pos, updated_father_bounds);
-                    
+                    combined = match combined {
+                        None => Some(father_bound),
+                        Some((existing_b, existing_flag)) => Some((
+                            Bounds {
+                                min: existing_b.min.min(father_bound.0.min),
+                                max: existing_b.max.max(father_bound.0.max),
+                            },
+                            existing_flag && father_bound.1,
+                        )),
+                    };
                 }
-                
+
+                if let Some(bounds) = combined {
+                    next_inherited_inputs[pos].insert(input_name.clone(), bounds);
+                }
             }
-                
-                    
-                  
-            
-            // in other case it is not a signal of the children component, no need to study
         }
-    
 
+        // 3. Propagate outputs: Child -> Father (for every declared output signal of the child)
+        let mut next_received_outputs: Vec<HashMap<String, (Bounds, bool)>> =
+            vec![HashMap::new(); num_instances];
+
+        for (template_id, fathers) in &template_to_fathers {
+            let pos = id_to_position[template_id];
+            let template_name = &instances[pos].template_name;
+            let template_outputs = program_archive.get_template_data(template_name).get_outputs();
+
+            for output_name in template_outputs.keys() {
+                if let Some(child_out_bounds) = instances[pos].signals_to_bounds.get(output_name) {
+                    for (comp_name, father_id) in fathers {
+                        let father_pos = id_to_position[father_id];
+                        let father_signal_key = format!("{}.{}", comp_name, output_name);
+
+                        next_received_outputs[father_pos]
+                            .entry(father_signal_key)
+                            .and_modify(|(existing_b, existing_flag)| {
+                                *existing_b = Bounds {
+                                    min: existing_b.min.clone().min(child_out_bounds.0.min.clone()),
+                                    max: existing_b.max.clone().max(child_out_bounds.0.max.clone()),
+                                };
+                                *existing_flag = *existing_flag && child_out_bounds.1;
+                            })
+                            .or_insert_with(|| child_out_bounds.clone());
+                    }
+                }
+            }
+        }
+
+        // If neither inherited inputs nor received outputs changed, another pass is guaranteed identical
+        let mut seeds_changed = false;
+        for pos in 0..num_instances {
+            if bounds_map_changed(&inherited_inputs[pos], &next_inherited_inputs[pos])
+                || bounds_map_changed(&received_outputs[pos], &next_received_outputs[pos])
+            {
+                seeds_changed = true;
+                break;
+            }
+        }
+
+        inherited_inputs = next_inherited_inputs;
+        received_outputs = next_received_outputs;
+
+        if !seeds_changed {
+            println!("Bounds converged in {} iteration(s)\n", iteration + 1);
+            break;
+        }
     }
 
-    for (father_pos, updated_father_bounds) in father_updates {
-        instances[father_pos].signals_to_bounds = updated_father_bounds;
-    }
-
-    // Third round -> compute the bounds taking into account the statements the the input values, and the received out values from the fathers
-    for instance in instances.iter_mut() {
-        let environment = transform_header_into_environment(&instance.header);
-        treat_statement(&instance.code, &mut instance.signals_to_bounds, &environment, &prime);
+    // Print final bounds for each template instance
+    for instance in instances.iter() {
+        println!("Template: {}", instance.template_name);
         for (signal, bounds) in &instance.signals_to_bounds {
             println!("Signal: {}, Bounds: {:?}", signal, bounds);
         }
-        println!()
+        println!();
     }
-
-
 
     if reports.is_empty() {
         Result::Ok(())
